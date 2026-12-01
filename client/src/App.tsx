@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
-import { draftPrototypeBrief, generateConceptImage, generateOpenScad, sendChat } from './lib/llmClient'
-import type { PrototypeBrief } from './lib/llmClient'
+import { draftPrototypeBrief, downloadPrintBundle, generateConceptImage, generatePrintPart, generatePrintPlan, sendChat } from './lib/llmClient'
+import type { PrintPlan, PrintPart, PrototypeBrief } from './lib/llmClient'
 
 type Message = {
   id: number
@@ -15,11 +15,13 @@ type Generation = {
   imageUrl: string
   imageBlob: Blob
   brief: PrototypeBrief
-  openscadCode?: string
+  printPlan?: PrintPlan
+  partCodes?: Record<string, string>
+  partErrors?: Record<string, string>
 }
 
 type VisualizerView = 'brief' | 'image' | 'history'
-type GenerationTab = 'brief' | 'openscad'
+type GenerationTab = 'brief' | 'plan' | 'files'
 
 const stages = [
   'Form',
@@ -107,7 +109,12 @@ function App() {
   const [visualizerView, setVisualizerView] = useState<VisualizerView>('brief')
   const [generationTab, setGenerationTab] = useState<GenerationTab>('brief')
   const [generatingOpenScadId, setGeneratingOpenScadId] = useState<string | null>(null)
-  const [openScadError, setOpenScadError] = useState('')
+  const [generatingPartsId, setGeneratingPartsId] = useState<string | null>(null)
+  const [generatingPartKey, setGeneratingPartKey] = useState<string | null>(null)
+  const [printPlanError, setPrintPlanError] = useState('')
+  const [activeFileId, setActiveFileId] = useState('assembly')
+  const [isDownloadingBundle, setIsDownloadingBundle] = useState(false)
+  const [bundleError, setBundleError] = useState('')
   const [codeCopied, setCodeCopied] = useState(false)
   const imageUrls = useRef<string[]>([])
 
@@ -211,21 +218,157 @@ function App() {
     setVisualizerView('image')
     setGenerationTab('brief')
     setVisualizationError('')
-    setOpenScadError('')
+    setPrintPlanError('')
+    setBundleError('')
   }
 
-  const generateOpenScadForGeneration = async (generation: Generation) => {
+  const generatePrintPlanForGeneration = async (generation: Generation) => {
     setGeneratingOpenScadId(generation.id)
-    setOpenScadError('')
+    setPrintPlanError('')
     setCodeCopied(false)
     try {
-      const code = await generateOpenScad(generation.imageBlob, generation.brief)
-      setGenerations((current) => current.map((item) => item.id === generation.id ? { ...item, openscadCode: code } : item))
-      setGenerationTab('openscad')
+      const plan = await generatePrintPlan(generation.imageBlob, generation.brief)
+      setGenerations((current) => current.map((item) => item.id === generation.id
+        ? { ...item, printPlan: plan, partCodes: {}, partErrors: {} }
+        : item))
+      setActiveFileId('assembly')
+      setGenerationTab('plan')
     } catch (requestError) {
-      setOpenScadError(requestError instanceof Error ? requestError.message : 'Could not generate OpenSCAD code')
+      setPrintPlanError(requestError instanceof Error ? requestError.message : 'Could not create a print plan')
     } finally {
       setGeneratingOpenScadId(null)
+    }
+  }
+
+  const savePrintPlan = (generationId: string, update: (plan: PrintPlan) => PrintPlan) => {
+    setGenerations((current) => current.map((item) => item.id === generationId && item.printPlan
+      ? { ...item, printPlan: update(item.printPlan), partCodes: {}, partErrors: {} }
+      : item))
+  }
+
+  const updatePrintPart = (generationId: string, partId: string, update: (part: PrintPart) => PrintPart) => {
+    savePrintPlan(generationId, (plan) => {
+      const parts = plan.parts.map((part) => part.id === partId ? update(part) : part)
+      return { ...plan, parts, strategy: parts.length > 1 ? 'multi_part' : 'single_piece' }
+    })
+  }
+
+  const addPrintPart = (generation: Generation) => {
+    if (!generation.printPlan || generation.printPlan.parts.length >= 6) return
+    let suffix = generation.printPlan.parts.length + 1
+    let id = `part_${suffix}`
+    while (generation.printPlan.parts.some((part) => part.id === id)) {
+      suffix += 1
+      id = `part_${suffix}`
+    }
+    const newPart: PrintPart = {
+      id,
+      name: `Part ${suffix}`,
+      description: 'Describe the geometry and role of this printable part.',
+      print_orientation: 'Choose a stable orientation on the build plate.',
+      joining_method: 'Describe how this part attaches to the others.',
+      assembly_notes: 'Add any fit or assembly notes.',
+      position_mm: [0, 0, 0],
+      rotation_deg: [0, 0, 0],
+    }
+    savePrintPlan(generation.id, (plan) => ({
+      ...plan,
+      strategy: 'multi_part',
+      parts: [...plan.parts, newPart],
+    }))
+  }
+
+  const removePrintPart = (generation: Generation, partId: string) => {
+    if (!generation.printPlan || generation.printPlan.parts.length <= 1) return
+    savePrintPlan(generation.id, (plan) => {
+      const parts = plan.parts.filter((part) => part.id !== partId)
+      return {
+        ...plan,
+        parts,
+        strategy: parts.length > 1 ? 'multi_part' : 'single_piece',
+      }
+    })
+    setGenerations((current) => current.map((item) => {
+      if (item.id !== generation.id) return item
+      const partCodes = { ...item.partCodes }
+      const partErrors = { ...item.partErrors }
+      delete partCodes[partId]
+      delete partErrors[partId]
+      return { ...item, partCodes, partErrors }
+    }))
+  }
+
+  const generatePartForGeneration = async (generation: Generation, partId: string) => {
+    if (!generation.printPlan) return
+    const key = `${generation.id}:${partId}`
+    setGeneratingPartKey(key)
+    setPrintPlanError('')
+    try {
+      const code = await generatePrintPart(generation.imageBlob, generation.brief, generation.printPlan, partId)
+      setGenerations((current) => current.map((item) => {
+        if (item.id !== generation.id) return item
+        const partErrors = { ...item.partErrors }
+        delete partErrors[partId]
+        return { ...item, partCodes: { ...item.partCodes, [partId]: code }, partErrors }
+      }))
+    } catch (requestError) {
+      const message = requestError instanceof Error ? requestError.message : 'Could not generate this part'
+      setGenerations((current) => current.map((item) => item.id === generation.id
+        ? { ...item, partErrors: { ...item.partErrors, [partId]: message } }
+        : item))
+    } finally {
+      setGeneratingPartKey(null)
+    }
+  }
+
+  const generateAllParts = async (generation: Generation) => {
+    if (!generation.printPlan) return
+    setGeneratingPartsId(generation.id)
+    setPrintPlanError('')
+    try {
+      for (const part of generation.printPlan.parts) {
+        if (generation.partCodes?.[part.id]) continue
+        await generatePartForGeneration(generation, part.id)
+      }
+    } finally {
+      setGeneratingPartsId(null)
+    }
+    if (selectedGenerationId === generation.id) setGenerationTab('files')
+  }
+
+  const createAssemblyCode = (plan: PrintPlan) => [
+    '// Generated assembly preview. Keep this file beside the part .scad files.',
+    '$fn = 48;',
+    '',
+    ...plan.parts.map((part) => `include <${part.id}.scad>;`),
+    '',
+    ...plan.parts.flatMap((part) => [
+      `// ${part.name}`,
+      `translate([${part.position_mm.join(', ')}]) rotate([${part.rotation_deg.join(', ')}]) part_${part.id}();`,
+    ]),
+    '',
+  ].join('\n')
+
+  const downloadBundle = async (generation: Generation) => {
+    if (!generation.printPlan || !generation.partCodes) return
+    setIsDownloadingBundle(true)
+    setBundleError('')
+    try {
+      const bundle = await downloadPrintBundle(
+        generation.printPlan,
+        generation.partCodes,
+        createAssemblyCode(generation.printPlan),
+      )
+      const url = URL.createObjectURL(bundle)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `protodesigner-concept-${selectedGenerationNumber}.zip`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (requestError) {
+      setBundleError(requestError instanceof Error ? requestError.message : 'Could not create the file bundle')
+    } finally {
+      setIsDownloadingBundle(false)
     }
   }
 
@@ -233,9 +376,9 @@ function App() {
     try {
       await navigator.clipboard.writeText(code)
       setCodeCopied(true)
-      setOpenScadError('')
+      setPrintPlanError('')
     } catch {
-      setOpenScadError('Clipboard unavailable; download the .scad file instead.')
+      setPrintPlanError('Clipboard unavailable; download the .scad file instead.')
     }
   }
 
@@ -269,6 +412,12 @@ function App() {
   const currentPrompt = prompts[activeStage]
   const selectedGeneration = generations.find(({ id }) => id === selectedGenerationId)
   const selectedGenerationNumber = generations.findIndex(({ id }) => id === selectedGenerationId) + 1
+  const selectedFileCode = selectedGeneration?.printPlan
+    ? activeFileId === 'assembly'
+      ? createAssemblyCode(selectedGeneration.printPlan)
+      : selectedGeneration.partCodes?.[activeFileId] ?? ''
+    : ''
+  const allPartsGenerated = Boolean(selectedGeneration?.printPlan?.parts.every((part) => selectedGeneration.partCodes?.[part.id]))
 
   return (
     <main className={`app-shell ${darkMode ? 'dark' : ''}`}>
@@ -373,7 +522,7 @@ function App() {
           {visualizerView === 'history' && <div className="generation-grid">
             {generations.map((generation, index) => <button type="button" className="generation-card" key={generation.id} onClick={() => openGeneration(generation.id)}>
               <img src={generation.imageUrl} alt={`Generated concept ${index + 1}`} />
-              <span className="generation-card-copy"><strong>Concept {index + 1}</strong><small>{generation.brief.overall_form_and_silhouette}</small><small>{generation.brief.size_and_proportions}</small>{generation.openscadCode && <small className="code-ready">OpenSCAD ready</small>}</span>
+              <span className="generation-card-copy"><strong>Concept {index + 1}</strong><small>{generation.brief.overall_form_and_silhouette}</small><small>{generation.brief.size_and_proportions}</small>{generation.printPlan && <small className="code-ready">{Object.keys(generation.partCodes ?? {}).length}/{generation.printPlan.parts.length} parts generated</small>}</span>
               <span className="generation-card-arrow">→</span>
             </button>)}
           </div>}
@@ -390,22 +539,67 @@ function App() {
             <div className="generation-brief">
               <div className="generation-tabs" role="tablist" aria-label="Generation details">
                 <button type="button" role="tab" aria-selected={generationTab === 'brief'} className={generationTab === 'brief' ? 'active' : ''} onClick={() => setGenerationTab('brief')}>Brief</button>
-                {selectedGeneration.openscadCode && <button type="button" role="tab" aria-selected={generationTab === 'openscad'} className={generationTab === 'openscad' ? 'active' : ''} onClick={() => setGenerationTab('openscad')}>OpenSCAD</button>}
+                {selectedGeneration.printPlan && <>
+                  <button type="button" role="tab" aria-selected={generationTab === 'plan'} className={generationTab === 'plan' ? 'active' : ''} onClick={() => setGenerationTab('plan')}>Print plan</button>
+                  <button type="button" role="tab" aria-selected={generationTab === 'files'} className={generationTab === 'files' ? 'active' : ''} onClick={() => setGenerationTab('files')}>Files</button>
+                </>}
               </div>
               {generationTab === 'brief' && <>
                 <p className="eyebrow">Brief for concept {selectedGenerationNumber}</p>
                 {briefFields.map(({ key, label }) => <div className="generation-brief-item" key={key}><span>{label}</span><p>{selectedGeneration.brief[key]}</p></div>)}
               </>}
-              {generationTab === 'openscad' && selectedGeneration.openscadCode && <>
-                <div className="code-actions">
-                  <button type="button" onClick={() => void copyOpenScad(selectedGeneration.openscadCode!)}>{codeCopied ? 'Copied' : 'Copy code'}</button>
-                  <a href={`data:text/plain;charset=utf-8,${encodeURIComponent(selectedGeneration.openscadCode)}`} download={`protodesigner-concept-${selectedGenerationNumber}.scad`}>Download .scad</a>
+              {generationTab === 'plan' && selectedGeneration.printPlan && <div className="print-plan-editor">
+                <p className="print-plan-summary">{selectedGeneration.printPlan.rationale}</p>
+                <label className="print-plan-field"><span>Assembly overview</span><textarea disabled={generatingPartsId === selectedGeneration.id} value={selectedGeneration.printPlan.assembly_overview} onChange={(event) => savePrintPlan(selectedGeneration.id, (plan) => ({ ...plan, assembly_overview: event.target.value }))} rows={2} /></label>
+                {selectedGeneration.printPlan.parts.map((part, index) => <section className="print-part-card" key={part.id}>
+                  <header><strong>Part {index + 1}</strong>{selectedGeneration.printPlan!.parts.length > 1 && <button type="button" disabled={generatingPartsId === selectedGeneration.id} onClick={() => removePrintPart(selectedGeneration, part.id)}>Remove</button>}</header>
+                  <label className="print-plan-field"><span>Part name</span><input disabled={generatingPartsId === selectedGeneration.id} value={part.name} onChange={(event) => updatePrintPart(selectedGeneration.id, part.id, (current) => ({ ...current, name: event.target.value }))} /></label>
+                  <label className="print-plan-field"><span>Geometry and purpose</span><textarea disabled={generatingPartsId === selectedGeneration.id} value={part.description} rows={2} onChange={(event) => updatePrintPart(selectedGeneration.id, part.id, (current) => ({ ...current, description: event.target.value }))} /></label>
+                  <label className="print-plan-field"><span>Print orientation</span><textarea disabled={generatingPartsId === selectedGeneration.id} value={part.print_orientation} rows={2} onChange={(event) => updatePrintPart(selectedGeneration.id, part.id, (current) => ({ ...current, print_orientation: event.target.value }))} /></label>
+                  <label className="print-plan-field"><span>Joining method</span><textarea disabled={generatingPartsId === selectedGeneration.id} value={part.joining_method} rows={2} onChange={(event) => updatePrintPart(selectedGeneration.id, part.id, (current) => ({ ...current, joining_method: event.target.value }))} /></label>
+                  <label className="print-plan-field"><span>Assembly notes</span><textarea disabled={generatingPartsId === selectedGeneration.id} value={part.assembly_notes} rows={2} onChange={(event) => updatePrintPart(selectedGeneration.id, part.id, (current) => ({ ...current, assembly_notes: event.target.value }))} /></label>
+                  <div className="coordinate-fields">
+                    <span>Assembled position (mm)</span>
+                    {part.position_mm.map((value, axis) => <label key={`position-${axis}`}><span>{['X', 'Y', 'Z'][axis]}</span><input type="number" disabled={generatingPartsId === selectedGeneration.id} value={value} onChange={(event) => updatePrintPart(selectedGeneration.id, part.id, (current) => {
+                      const position = [...current.position_mm] as [number, number, number]
+                      position[axis] = Number(event.target.value)
+                      return { ...current, position_mm: position }
+                    })} /></label>)}
+                  </div>
+                  <div className="coordinate-fields">
+                    <span>Assembled rotation (degrees)</span>
+                    {part.rotation_deg.map((value, axis) => <label key={`rotation-${axis}`}><span>{['X', 'Y', 'Z'][axis]}</span><input type="number" disabled={generatingPartsId === selectedGeneration.id} value={value} onChange={(event) => updatePrintPart(selectedGeneration.id, part.id, (current) => {
+                      const rotation = [...current.rotation_deg] as [number, number, number]
+                      rotation[axis] = Number(event.target.value)
+                      return { ...current, rotation_deg: rotation }
+                    })} /></label>)}
+                  </div>
+                </section>)}
+                <button type="button" className="add-part-button" disabled={generatingPartsId === selectedGeneration.id || selectedGeneration.printPlan.parts.length >= 6} onClick={() => addPrintPart(selectedGeneration)}>＋ Add part</button>
+              </div>}
+              {generationTab === 'files' && selectedGeneration.printPlan && <div className="generated-files">
+                <div className="file-list">
+                  <button type="button" className={activeFileId === 'assembly' ? 'active' : ''} onClick={() => setActiveFileId('assembly')}><span>assembly.scad</span><small>Preview full assembled model</small></button>
+                  {selectedGeneration.printPlan.parts.map((part) => <div className="generated-file-row" key={part.id}>
+                    <button type="button" className={activeFileId === part.id ? 'active' : ''} onClick={() => setActiveFileId(part.id)}><span>{part.name}</span><small>{selectedGeneration.partCodes?.[part.id] ? 'Code ready' : 'Not generated'}</small></button>
+                    <button type="button" disabled={generatingPartKey !== null || generatingPartsId !== null} onClick={() => void generatePartForGeneration(selectedGeneration, part.id)}>{generatingPartKey === `${selectedGeneration.id}:${part.id}` ? 'Generating…' : selectedGeneration.partCodes?.[part.id] ? 'Regenerate' : 'Generate'}</button>
+                  </div>)}
                 </div>
-                <pre className="openscad-code"><code>{selectedGeneration.openscadCode}</code></pre>
+                {activeFileId === 'assembly' || selectedGeneration.partCodes?.[activeFileId] ? <>
+                  <div className="code-actions">
+                    <button type="button" onClick={() => void copyOpenScad(selectedFileCode)}>{codeCopied ? 'Copied' : 'Copy code'}</button>
+                    <a href={`data:text/plain;charset=utf-8,${encodeURIComponent(selectedFileCode)}`} download={activeFileId === 'assembly' ? 'assembly.scad' : `${activeFileId}.scad`}>Download .scad</a>
+                  </div>
+                  <pre className="openscad-code"><code>{selectedFileCode}</code></pre>
+                </> : <p className="file-empty-state">Generate this part to review or download its OpenSCAD source.</p>}
+                {selectedGeneration.printPlan.parts.map((part) => selectedGeneration.partErrors?.[part.id] && <p className="visualize-error" role="alert" key={part.id}>{part.name}: {selectedGeneration.partErrors[part.id]}</p>)}
+                {allPartsGenerated && <button type="button" className="bundle-download" disabled={isDownloadingBundle} onClick={() => void downloadBundle(selectedGeneration)}>{isDownloadingBundle ? 'Preparing ZIP…' : 'Download complete ZIP bundle'}</button>}
+                {bundleError && <p className="visualize-error" role="alert">{bundleError}</p>}
                 <p className="code-disclaimer">AI-generated geometry is an editable starting point, not a validated or manufacturing-ready model.</p>
-              </>}
-              {generatingOpenScadId === selectedGeneration.id && <div className="code-loading"><span className="loading-orbit" />Sending image and brief to Gemini 3.8 Flash…</div>}
-              {openScadError && <p className="visualize-error" role="alert">{openScadError}</p>}
+              </div>}
+              {generatingOpenScadId === selectedGeneration.id && <div className="code-loading"><span className="loading-orbit" />Thinking through printability and assembly…</div>}
+              {generatingPartsId === selectedGeneration.id && <div className="code-loading"><span className="loading-orbit" />Generating part files one at a time…</div>}
+              {printPlanError && <p className="visualize-error" role="alert">{printPlanError}</p>}
             </div>
           </div>}
           {visualizationError && <p className="visualize-error" role="alert">{visualizationError}</p>}
@@ -421,7 +615,8 @@ function App() {
               <button type="button" className="dialog-secondary" onClick={() => setVisualizerView('history')}>Back to history</button>
               <a className="dialog-secondary download-image" href={selectedGeneration.imageUrl} download={`protodesigner-concept-${selectedGenerationNumber}.png`}>Download image</a>
               <button type="button" className="dialog-secondary" disabled={isGeneratingImage} onClick={editSelectedBrief}>Edit brief</button>
-              <button type="button" className="dialog-primary" disabled={generatingOpenScadId !== null} onClick={() => selectedGeneration.openscadCode ? setGenerationTab('openscad') : void generateOpenScadForGeneration(selectedGeneration)}>{generatingOpenScadId === selectedGeneration.id ? 'Generating code…' : selectedGeneration.openscadCode ? 'View OpenSCAD' : 'Generate OpenSCAD'} <span>→</span></button>
+              <button type="button" className="dialog-primary" disabled={generatingOpenScadId !== null || generatingPartsId !== null} onClick={() => selectedGeneration.printPlan ? setGenerationTab('plan') : void generatePrintPlanForGeneration(selectedGeneration)}>{generatingOpenScadId === selectedGeneration.id ? 'Planning print…' : selectedGeneration.printPlan ? 'Review print plan' : 'Plan for printing'} <span>→</span></button>
+              {generationTab === 'plan' && selectedGeneration.printPlan && <button type="button" className="dialog-primary" disabled={generatingPartsId !== null || generatingPartKey !== null} onClick={() => void generateAllParts(selectedGeneration)}>{generatingPartsId === selectedGeneration.id ? 'Generating parts…' : allPartsGenerated ? 'View generated files' : 'Approve plan & generate parts'} <span>→</span></button>}
               <button type="button" className="dialog-primary" disabled={isGeneratingImage} onClick={() => void generateFromBrief(selectedGeneration.brief)}>{isGeneratingImage ? 'Generating…' : 'Generate another'} <span>→</span></button>
             </>}
           </footer>

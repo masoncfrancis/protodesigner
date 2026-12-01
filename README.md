@@ -1,8 +1,12 @@
 # ProtoDesigner
 
-ProtoDesigner turns an early product idea into a physical-design brief, an AI-generated concept image, and editable OpenSCAD starter code. A guided chat helps shape the enclosure—form, scale, placement, controls, materials, and build constraints—then lets you review and edit the brief before generating concepts.
+ProtoDesigner turns an early product idea into a physical-design brief, an AI-generated concept image, and editable OpenSCAD starter code. A guided chat helps shape the enclosure—form, scale, placement, controls, materials, and build constraints—then lets you review and edit the brief before generating concepts. For each concept, it can propose a print plan, let you refine the parts and assembly, and generate separate OpenSCAD files plus an assembly preview.
 
 Generated images and code are concept starting points, not validated manufacturing designs.
+
+## Plan and generate printable parts
+
+Open a generated concept and choose **Plan for printing**. Review the suggested single-piece or multi-part breakdown, edit the part descriptions and assembly placement, then approve the plan to generate the part files. Parts are generated individually, so a failed part can be retried without regenerating successful parts. The Files view includes the part sources, an `assembly.scad` preview, individual downloads, and a ZIP bundle when all parts are ready.
 
 ## Requirements
 

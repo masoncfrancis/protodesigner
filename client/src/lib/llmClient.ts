@@ -15,6 +15,24 @@ export type PrototypeBrief = {
   visual_direction: string
 }
 
+export type PrintPart = {
+  id: string
+  name: string
+  description: string
+  print_orientation: string
+  joining_method: string
+  assembly_notes: string
+  position_mm: [number, number, number]
+  rotation_deg: [number, number, number]
+}
+
+export type PrintPlan = {
+  strategy: 'single_piece' | 'multi_part'
+  rationale: string
+  assembly_overview: string
+  parts: PrintPart[]
+}
+
 export type DiscoveryRequest = {
   messages: { role: ChatRole; content: string }[]
   stage: string
@@ -71,18 +89,59 @@ export async function generateConceptImage(brief: PrototypeBrief): Promise<Blob>
   return image
 }
 
-export async function generateOpenScad(image: Blob, brief: PrototypeBrief): Promise<string> {
+function createOpenScadForm(image: Blob, brief: PrototypeBrief): FormData {
   const form = new FormData()
   form.append('image', image, `concept.${image.type.split('/')[1] ?? 'png'}`)
   form.append('brief_json', JSON.stringify(brief))
+  return form
+}
 
-  const response = await fetch('/api/openscad/generate', { method: 'POST', body: form })
-  if (!response.ok) {
-    const body = await response.json().catch(() => null) as { detail?: string } | null
-    throw new Error(body?.detail ?? `Request failed (${response.status})`)
-  }
+async function readOpenScadError(response: Response): Promise<Error> {
+  const body = await response.json().catch(() => null) as { detail?: string } | null
+  return new Error(body?.detail ?? `Request failed (${response.status})`)
+}
 
-  const body = await response.json() as { code?: string }
-  if (!body.code?.trim()) throw new Error('Gemini returned no OpenSCAD code')
+export async function generatePrintPlan(image: Blob, brief: PrototypeBrief): Promise<PrintPlan> {
+  const response = await fetch('/api/openscad/plan', {
+    method: 'POST',
+    body: createOpenScadForm(image, brief),
+  })
+  if (!response.ok) throw await readOpenScadError(response)
+
+  const body = await response.json() as { plan?: PrintPlan }
+  if (!body.plan?.parts?.length) throw new Error('Gemini returned an empty print plan')
+  return body.plan
+}
+
+export async function generatePrintPart(
+  image: Blob,
+  brief: PrototypeBrief,
+  plan: PrintPlan,
+  partId: string,
+): Promise<string> {
+  const form = createOpenScadForm(image, brief)
+  form.append('plan_json', JSON.stringify(plan))
+  const response = await fetch(`/api/openscad/parts/${encodeURIComponent(partId)}/generate`, {
+    method: 'POST',
+    body: form,
+  })
+  if (!response.ok) throw await readOpenScadError(response)
+
+  const body = await response.json() as { part_id?: string; code?: string }
+  if (body.part_id !== partId || !body.code?.trim()) throw new Error('Gemini returned invalid part code')
   return body.code
+}
+
+export async function downloadPrintBundle(
+  plan: PrintPlan,
+  partCodes: Record<string, string>,
+  assemblyCode: string,
+): Promise<Blob> {
+  const response = await fetch('/api/openscad/bundle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ plan, part_codes: partCodes, assembly_code: assemblyCode }),
+  })
+  if (!response.ok) throw await readOpenScadError(response)
+  return response.blob()
 }

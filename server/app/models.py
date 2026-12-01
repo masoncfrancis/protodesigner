@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ChatMessage(BaseModel):
@@ -56,3 +56,58 @@ class BriefResponse(BaseModel):
 
 class OpenScadResponse(BaseModel):
     code: str
+
+
+class PrintPart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(min_length=1, max_length=500)
+    print_orientation: str = Field(min_length=1, max_length=300)
+    joining_method: str = Field(min_length=1, max_length=300)
+    assembly_notes: str = Field(min_length=1, max_length=500)
+    position_mm: tuple[float, float, float]
+    rotation_deg: tuple[float, float, float]
+
+
+class PrintPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: Literal["single_piece", "multi_part"]
+    rationale: str = Field(min_length=1, max_length=1000)
+    assembly_overview: str = Field(min_length=1, max_length=1000)
+    parts: list[PrintPart] = Field(min_length=1, max_length=6)
+
+    @model_validator(mode="after")
+    def validate_parts(self) -> "PrintPlan":
+        ids = [part.id for part in self.parts]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Part IDs must be unique")
+        if (self.strategy == "single_piece") != (len(self.parts) == 1):
+            raise ValueError("Single-piece plans must have exactly one part")
+        return self
+
+
+class PrintPlanResponse(BaseModel):
+    plan: PrintPlan
+
+
+class PrintPartResponse(BaseModel):
+    part_id: str
+    code: str
+
+
+class BundleRequest(BaseModel):
+    plan: PrintPlan
+    part_codes: dict[str, str] = Field(max_length=6)
+    assembly_code: str = Field(min_length=1, max_length=500_000)
+
+    @model_validator(mode="after")
+    def validate_bundle(self) -> "BundleRequest":
+        expected_ids = {part.id for part in self.plan.parts}
+        if set(self.part_codes) != expected_ids:
+            raise ValueError("Bundle must contain code for every planned part")
+        if any(not code.strip() or len(code) > 500_000 for code in self.part_codes.values()):
+            raise ValueError("Part code is empty or too large")
+        return self
