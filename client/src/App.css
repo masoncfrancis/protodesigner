@@ -63,4 +63,10 @@
 .file-empty-state { color: #aaa8b0; font-size: 10px; }
 .bundle-download { justify-self: start; border-color: #8a7138; color: #e8c86f; }
 .bundle-download:disabled { opacity: .5; }
+.bulk-generate-button { justify-self: stretch; border: 1px solid #8a7138; border-radius: 7px; padding: 10px; background: #3a3324; color: #f0d581; text-align: left; font-size: 11px; }
+.bulk-generate-button:disabled { opacity: .65; cursor: wait; }
+.parts-progress { display: grid; gap: 7px; margin: 10px 0; color: #d7d4ca; font-size: 10px; }
+.parts-progress > div { display: flex; align-items: center; gap: 8px; }
+.parts-progress progress { width: 100%; height: 6px; accent-color: #dfbd61; }
+.parts-progress small { color: #aaa8b0; }
 @media (max-width: 680px) { .coordinate-fields { grid-template-columns: 1fr repeat(3, 44px); }.generated-file-row > button:last-child { min-width: 66px; } }

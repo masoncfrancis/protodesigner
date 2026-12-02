@@ -20,6 +20,13 @@ type Generation = {
   partErrors?: Record<string, string>
 }
 
+type PartGenerationProgress = {
+  generationId: string
+  completed: number
+  total: number
+  activePartIds: string[]
+}
+
 type VisualizerView = 'brief' | 'image' | 'history'
 type GenerationTab = 'brief' | 'plan' | 'files'
 
@@ -67,6 +74,8 @@ const initialMessages: Message[] = [
   },
 ]
 
+const PART_GENERATION_CONCURRENCY = 3
+
 const briefFields: { key: keyof PrototypeBrief; label: string }[] = [
   { key: 'product_purpose', label: 'Purpose (brief context)' },
   { key: 'overall_form_and_silhouette', label: 'Overall form and silhouette' },
@@ -110,7 +119,8 @@ function App() {
   const [generationTab, setGenerationTab] = useState<GenerationTab>('brief')
   const [generatingOpenScadId, setGeneratingOpenScadId] = useState<string | null>(null)
   const [generatingPartsId, setGeneratingPartsId] = useState<string | null>(null)
-  const [generatingPartKey, setGeneratingPartKey] = useState<string | null>(null)
+  const [generatingPartKeys, setGeneratingPartKeys] = useState<string[]>([])
+  const [partGenerationProgress, setPartGenerationProgress] = useState<PartGenerationProgress | null>(null)
   const [printPlanError, setPrintPlanError] = useState('')
   const [activeFileId, setActiveFileId] = useState('assembly')
   const [isDownloadingBundle, setIsDownloadingBundle] = useState(false)
@@ -301,7 +311,7 @@ function App() {
   const generatePartForGeneration = async (generation: Generation, partId: string) => {
     if (!generation.printPlan) return
     const key = `${generation.id}:${partId}`
-    setGeneratingPartKey(key)
+    setGeneratingPartKeys((current) => current.includes(key) ? current : [...current, key])
     setPrintPlanError('')
     try {
       const code = await generatePrintPart(generation.imageBlob, generation.brief, generation.printPlan, partId)
@@ -317,19 +327,47 @@ function App() {
         ? { ...item, partErrors: { ...item.partErrors, [partId]: message } }
         : item))
     } finally {
-      setGeneratingPartKey(null)
+      setGeneratingPartKeys((current) => current.filter((partKey) => partKey !== key))
     }
   }
 
   const generateAllParts = async (generation: Generation) => {
-    if (!generation.printPlan) return
+    if (!generation.printPlan || generatingPartsId !== null || generatingPartKeys.length > 0) return
+    const partsToGenerate = generation.printPlan.parts.filter((part) => !generation.partCodes?.[part.id])
+    if (partsToGenerate.length === 0) {
+      setGenerationTab('files')
+      return
+    }
+
     setGeneratingPartsId(generation.id)
     setPrintPlanError('')
-    try {
-      for (const part of generation.printPlan.parts) {
-        if (generation.partCodes?.[part.id]) continue
+    setPartGenerationProgress({
+      generationId: generation.id,
+      completed: 0,
+      total: partsToGenerate.length,
+      activePartIds: [],
+    })
+    const workerCount = Math.min(PART_GENERATION_CONCURRENCY, partsToGenerate.length)
+    const workerParts = Array.from({ length: workerCount }, (_, workerIndex) =>
+      partsToGenerate.filter((_, partIndex) => partIndex % workerCount === workerIndex))
+    const generateWorkerParts = async (parts: PrintPart[]) => {
+      for (const part of parts) {
+        setPartGenerationProgress((current) => current?.generationId === generation.id
+          ? { ...current, activePartIds: [...current.activePartIds, part.id] }
+          : current)
         await generatePartForGeneration(generation, part.id)
+        setPartGenerationProgress((current) => current?.generationId === generation.id
+          ? {
+              ...current,
+              completed: current.completed + 1,
+              activePartIds: current.activePartIds.filter((partId) => partId !== part.id),
+            }
+          : current)
       }
+    }
+
+    try {
+      await Promise.all(workerParts.map((parts) => generateWorkerParts(parts)))
     } finally {
       setGeneratingPartsId(null)
     }
@@ -418,6 +456,10 @@ function App() {
       : selectedGeneration.partCodes?.[activeFileId] ?? ''
     : ''
   const allPartsGenerated = Boolean(selectedGeneration?.printPlan?.parts.every((part) => selectedGeneration.partCodes?.[part.id]))
+  const missingPartCount = selectedGeneration?.printPlan?.parts.filter((part) => !selectedGeneration.partCodes?.[part.id]).length ?? 0
+  const selectedPartGenerationProgress = partGenerationProgress?.generationId === selectedGeneration?.id
+    ? partGenerationProgress
+    : null
 
   return (
     <main className={`app-shell ${darkMode ? 'dark' : ''}`}>
@@ -578,11 +620,16 @@ function App() {
                 <button type="button" className="add-part-button" disabled={generatingPartsId === selectedGeneration.id || selectedGeneration.printPlan.parts.length >= 6} onClick={() => addPrintPart(selectedGeneration)}>＋ Add part</button>
               </div>}
               {generationTab === 'files' && selectedGeneration.printPlan && <div className="generated-files">
+                {!allPartsGenerated && <button type="button" className="bulk-generate-button" disabled={generatingPartsId !== null || generatingPartKeys.length > 0} onClick={() => void generateAllParts(selectedGeneration)}>
+                  {generatingPartsId === selectedGeneration.id
+                    ? `Generating parts (${selectedPartGenerationProgress?.completed ?? 0}/${selectedPartGenerationProgress?.total ?? missingPartCount})…`
+                    : `Generate all missing parts (${missingPartCount})`}
+                </button>}
                 <div className="file-list">
                   <button type="button" className={activeFileId === 'assembly' ? 'active' : ''} onClick={() => setActiveFileId('assembly')}><span>assembly.scad</span><small>Preview full assembled model</small></button>
                   {selectedGeneration.printPlan.parts.map((part) => <div className="generated-file-row" key={part.id}>
-                    <button type="button" className={activeFileId === part.id ? 'active' : ''} onClick={() => setActiveFileId(part.id)}><span>{part.name}</span><small>{selectedGeneration.partCodes?.[part.id] ? 'Code ready' : 'Not generated'}</small></button>
-                    <button type="button" disabled={generatingPartKey !== null || generatingPartsId !== null} onClick={() => void generatePartForGeneration(selectedGeneration, part.id)}>{generatingPartKey === `${selectedGeneration.id}:${part.id}` ? 'Generating…' : selectedGeneration.partCodes?.[part.id] ? 'Regenerate' : 'Generate'}</button>
+                    <button type="button" className={activeFileId === part.id ? 'active' : ''} onClick={() => setActiveFileId(part.id)}><span>{part.name}</span><small>{generatingPartKeys.includes(`${selectedGeneration.id}:${part.id}`) ? 'Generating…' : selectedGeneration.partCodes?.[part.id] ? 'Code ready' : selectedGeneration.partErrors?.[part.id] ? 'Generation failed' : 'Not generated'}</small></button>
+                    <button type="button" disabled={generatingPartKeys.length > 0 || generatingPartsId !== null} onClick={() => void generatePartForGeneration(selectedGeneration, part.id)}>{generatingPartKeys.includes(`${selectedGeneration.id}:${part.id}`) ? 'Generating…' : selectedGeneration.partCodes?.[part.id] ? 'Regenerate' : selectedGeneration.partErrors?.[part.id] ? 'Retry' : 'Generate'}</button>
                   </div>)}
                 </div>
                 {activeFileId === 'assembly' || selectedGeneration.partCodes?.[activeFileId] ? <>
@@ -598,7 +645,11 @@ function App() {
                 <p className="code-disclaimer">AI-generated geometry is an editable starting point, not a validated or manufacturing-ready model.</p>
               </div>}
               {generatingOpenScadId === selectedGeneration.id && <div className="code-loading"><span className="loading-orbit" />Thinking through printability and assembly…</div>}
-              {generatingPartsId === selectedGeneration.id && <div className="code-loading"><span className="loading-orbit" />Generating part files one at a time…</div>}
+              {generatingPartsId === selectedGeneration.id && selectedPartGenerationProgress && <div className="parts-progress" role="status">
+                <div><span className="loading-orbit" />Generating parts · {selectedPartGenerationProgress.completed} of {selectedPartGenerationProgress.total} finished</div>
+                <progress value={selectedPartGenerationProgress.completed} max={selectedPartGenerationProgress.total} />
+                {selectedPartGenerationProgress.activePartIds.length > 0 && <small>In progress: {selectedPartGenerationProgress.activePartIds.map((partId) => selectedGeneration.printPlan?.parts.find((part) => part.id === partId)?.name ?? partId).join(', ')}</small>}
+              </div>}
               {printPlanError && <p className="visualize-error" role="alert">{printPlanError}</p>}
             </div>
           </div>}
@@ -616,7 +667,7 @@ function App() {
               <a className="dialog-secondary download-image" href={selectedGeneration.imageUrl} download={`protodesigner-concept-${selectedGenerationNumber}.png`}>Download image</a>
               <button type="button" className="dialog-secondary" disabled={isGeneratingImage} onClick={editSelectedBrief}>Edit brief</button>
               <button type="button" className="dialog-primary" disabled={generatingOpenScadId !== null || generatingPartsId !== null} onClick={() => selectedGeneration.printPlan ? setGenerationTab('plan') : void generatePrintPlanForGeneration(selectedGeneration)}>{generatingOpenScadId === selectedGeneration.id ? 'Planning print…' : selectedGeneration.printPlan ? 'Review print plan' : 'Plan for printing'} <span>→</span></button>
-              {generationTab === 'plan' && selectedGeneration.printPlan && <button type="button" className="dialog-primary" disabled={generatingPartsId !== null || generatingPartKey !== null} onClick={() => void generateAllParts(selectedGeneration)}>{generatingPartsId === selectedGeneration.id ? 'Generating parts…' : allPartsGenerated ? 'View generated files' : 'Approve plan & generate parts'} <span>→</span></button>}
+              {generationTab === 'plan' && selectedGeneration.printPlan && <button type="button" className="dialog-primary" disabled={generatingPartsId !== null || generatingPartKeys.length > 0} onClick={() => void generateAllParts(selectedGeneration)}>{generatingPartsId === selectedGeneration.id ? `Generating ${selectedPartGenerationProgress?.completed ?? 0}/${selectedPartGenerationProgress?.total ?? 0}…` : allPartsGenerated ? 'View generated files' : 'Approve & generate all parts'} <span>→</span></button>}
               <button type="button" className="dialog-primary" disabled={isGeneratingImage} onClick={() => void generateFromBrief(selectedGeneration.brief)}>{isGeneratingImage ? 'Generating…' : 'Generate another'} <span>→</span></button>
             </>}
           </footer>
