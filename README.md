@@ -6,7 +6,7 @@ Generated images and code are concept starting points, not validated manufacturi
 
 ## Plan and generate printable parts
 
-Open a generated concept and choose **Plan for printing**. Review the suggested single-piece or multi-part breakdown, edit the part descriptions and assembly placement, then approve the plan to generate the part files. Parts are generated individually, so a failed part can be retried without regenerating successful parts. The Files view includes the part sources, an `assembly.scad` preview, individual downloads, and a ZIP bundle when all parts are ready.
+Open a generated concept and choose **Plan for printing**. Review the suggested single-piece or multi-part breakdown, edit the part descriptions and assembly placement, then approve the plan to generate all part files concurrently (up to three at a time). Failed parts can be retried without regenerating successful ones. The Files view includes generation progress, the part sources, an `assembly.scad` preview, individual downloads, and a ZIP bundle when all parts are ready.
 
 ## Requirements
 
