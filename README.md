@@ -10,9 +10,9 @@ Open a generated concept and choose **Plan for printing**. Review the suggested 
 
 ## Requirements
 
-- Python 3.11 or newer
+- Python 3.15 or newer
 - [uv](https://docs.astral.sh/uv/)
-- Node.js and npm (compatible with Vite 8)
+- Node.js 26
 - API credentials for an OpenAI Responses API-compatible provider and Google Gemini
 
 ## Configure API credentials
@@ -49,7 +49,7 @@ uv sync
 Start the API in one terminal, from `server/`:
 
 ```sh
-uv run uvicorn app.main:app --reload --port 8000
+uv run fastapi run app/main.py
 ```
 
 Install and start the frontend in a second terminal:
