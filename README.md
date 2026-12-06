@@ -45,7 +45,7 @@ uv sync
 Start the API in one terminal, from `server/`:
 
 ```sh
-uv run uvicorn app.main:app --reload --port 8000
+uv run fastapi run app/main.py
 ```
 
 Install and start the frontend in a second terminal:
