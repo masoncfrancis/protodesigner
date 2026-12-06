@@ -6,7 +6,7 @@ Generated images and code are concept starting points, not validated manufacturi
 
 ## Requirements
 
-- Python 3.14 or newer
+- Python 3.15 or newer
 - [uv](https://docs.astral.sh/uv/)
 - Node.js 26
 - API credentials for an OpenAI Responses API-compatible provider and Google Gemini
